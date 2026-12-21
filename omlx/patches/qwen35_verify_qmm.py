@@ -64,10 +64,9 @@ operands in registers from one packed word per 32 inputs (bf16 ``128 + q``,
 exact), so no threadgroup dequant tile is needed; the group fold removes
 ``128 * sum(x)`` and applies scale and bias. The verifier's projection tuples
 share one launch (``vk_group_sg8``, mixed 4/5-bit widths allowed) and the dense
-MLP's gate/up/SiLU is one launch (``vk_swiglu_sg8``). On tensor-unit GPUs a single
-projection below six rows stays on stock qmm, and the skinny kernel takes the
-wide projections of this window where one timing on the running GPU finds it
-clearly faster (``tensor_rows_route``).
+MLP's gate/up/SiLU is one launch (``vk_swiglu_sg8``). On tensor-unit GPUs, single
+wide projections at four or five rows use the skinny kernel only where it
+beats stock qmm. Eligible six- to sixteen-row projections use stock qmv_nax.
 
 The armed verifier also fuses each residual add with the next RMSNorm
 (bit-exact to the separate ops) and submits the partial graph every few
@@ -964,9 +963,7 @@ def sg8_swiglu_eligible(gate, up, x) -> bool:
     ) and not _tensor_swiglu(gate, up, rows, x.dtype)
 
 
-_TENSOR_PROBE_LAUNCHES = 32
 _TENSOR_PROBE_ROWS = 8
-_TENSOR_PROBE_ROUNDS = 9
 _TENSOR_MARGIN = 0.9
 _TENSOR_MIN_SIDE = 4096
 _TENSOR_ROUTES: dict = {}
@@ -1012,31 +1009,14 @@ def _tensor_linear(layer, x):
     )
 
 
-def _tensor_wins(kind: str, layers, dtype, tensor, sg8) -> bool:
+def _tensor_wins(kind: str, layers, dtype, tensor, baseline) -> bool:
     width = _tensor_sides(layers[0])[0]
     x = mx.random.normal((_TENSOR_PROBE_ROWS, width), key=mx.random.key(0))
     x = x.astype(dtype)
 
-    def chained(step):
-        def build():
-            h, outs = x, []
-            for _ in range(_TENSOR_PROBE_LAUNCHES):
-                out = step(h)
-                outs.append(out)
-                lead = out[0] if isinstance(out, list) else out
-                repeats = -(-width // lead.shape[1])
-                h = (mx.tile(lead, (1, repeats))[:, :width] * 0.01).astype(dtype)
-            return outs
-
-        return build
-
     key = (kind, *(_tensor_key(layer, dtype) for layer in layers))
     return faster_on_this_gpu(
-        key,
-        chained(tensor),
-        chained(sg8),
-        margin=_TENSOR_MARGIN,
-        rounds=_TENSOR_PROBE_ROUNDS,
+        key, lambda: tensor(x), lambda: baseline(x), margin=_TENSOR_MARGIN
     )
 
 
@@ -1044,7 +1024,7 @@ def _tensor_rows(rows: int) -> bool:
     return _SG8_MIN_ROWS <= rows <= 8 and is_nax_available()
 
 
-def _tensor_route(kind: str, layers, dtype, tensor, sg8) -> bool:
+def _tensor_route(kind: str, layers, dtype, tensor, baseline) -> bool:
     key = (kind, *(_tensor_key(layer, dtype) for layer in layers))
     route = _TENSOR_ROUTES.get(key)
     if route is None:
@@ -1054,23 +1034,20 @@ def _tensor_route(kind: str, layers, dtype, tensor, sg8) -> bool:
                 min(width, max(_tensor_sides(layer)[1] for layer in layers))
                 >= _TENSOR_MIN_SIDE
                 and all(_tensor_capable(layer, dtype) for layer in layers)
-                and _tensor_wins(kind, layers, dtype, tensor, sg8)
+                and _tensor_wins(kind, layers, dtype, tensor, baseline)
             )
         except Exception:
-            logger.warning("verify kernel timing failed, keeping sg8", exc_info=True)
+            logger.warning("verify timing failed, keeping baseline", exc_info=True)
             route = False
         _TENSOR_ROUTES[key] = route
     return route
 
 
 def tensor_rows_route(layer, rows: int, dtype) -> bool:
-    """Whether a 4..8-row armed call of ``layer`` runs on the tensor-unit kernel.
+    """Whether the skinny kernel beats stock for a single verify projection.
 
-    ``sg8`` owns these row counts. On a tensor-unit GPU the skinny kernel is
-    faster for projections at least 4096 wide on both sides. Each such shape is
-    timed once at eight rows on the layer's own weights on the running GPU, as
-    a chain of dependent launches like the verify forward's, and switches only
-    where the skinny kernel is clearly faster.
+    The first eligible call times both paths at its own row count. Projections
+    with the same geometry and dtype share the decision across verify widths.
     """
     if not _tensor_rows(rows):
         return False
@@ -1078,9 +1055,9 @@ def tensor_rows_route(layer, rows: int, dtype) -> bool:
         "verify_linear",
         [layer],
         dtype,
-        lambda x: _tensor_linear(layer, x),
-        lambda x: vk_qmm_sg8(
-            x,
+        lambda x: _tensor_linear(layer, x[:rows]),
+        lambda x: mx.quantized_matmul(
+            x[:rows],
             layer.weight,
             layer.scales,
             layer.biases,

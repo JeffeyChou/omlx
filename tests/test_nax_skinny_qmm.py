@@ -171,6 +171,30 @@ def test_timed_wide_shapes_leave_sg8_for_the_skinny_kernel(monkeypatch):
     assert not vq.tensor_rows_route(gate, 8, bf16)
 
 
+def test_verify_probe_times_one_projection_against_stock(monkeypatch):
+    linear = _linear(4096, 4096, 4, mx.bfloat16, seed=18)
+    inputs, baselines = [], []
+
+    def tensor(layer, x):
+        inputs.append(x)
+        return x
+
+    def measure(key, candidate, baseline, **kwargs):
+        candidate()
+        baselines.append(baseline())
+        return False
+
+    monkeypatch.setattr(vq, "is_nax_available", lambda: True)
+    monkeypatch.setattr(vq, "_TENSOR_ROUTES", {})
+    monkeypatch.setattr(vq, "_tensor_linear", tensor)
+    monkeypatch.setattr(vq, "faster_on_this_gpu", measure)
+    assert not vq.tensor_rows_route(linear, 5, mx.bfloat16)
+    assert not vq.tensor_rows_route(linear, 5, mx.bfloat16)
+    assert len(inputs) == len(baselines) == 1
+    assert inputs[0].shape == (5, 4096)
+    assert mx.array_equal(baselines[0], linear(inputs[0])).item()
+
+
 @needs_nax
 def test_armed_five_row_call_follows_the_timing(monkeypatch):
     assert vq.apply_verify_qmm_patch()
